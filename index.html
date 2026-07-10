@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d0d0d">
 <title>LAX Widebody Arrivals</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>✈️</text></svg>">
 <style>
@@ -41,6 +42,9 @@
     font-family: var(--sans);
     font-size: 14px;
     display: flex; flex-direction: column;
+    -webkit-tap-highlight-color: transparent;
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
   }
   header {
     display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
@@ -65,8 +69,11 @@
     font-family: var(--mono); font-size: 12px; color: var(--ink-2);
     background: var(--surface-2); border: 1px solid var(--border); border-radius: 4px;
     padding: 4px 10px; cursor: pointer;
+    touch-action: manipulation;
   }
-  button:hover { color: var(--ink); border-color: var(--muted); }
+  @media (hover: hover) {
+    button:hover { color: var(--ink); border-color: var(--muted); }
+  }
   button.on { color: var(--ink); border-color: var(--muted); background: #26262c; }
 
   nav.tabs { display: flex; gap: 4px; padding: 8px 16px 0; background: var(--surface); border-bottom: 1px solid var(--border); }
@@ -86,16 +93,18 @@
     padding: 4px 11px; border-radius: 999px;
     border: 1px solid var(--border); background: var(--surface);
     color: var(--ink-2); cursor: pointer; user-select: none;
+    touch-action: manipulation;
   }
   .chip .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--dot); }
   .chip .n { color: var(--muted); }
   .chip.off { opacity: .38; }
-  .chip:hover { border-color: var(--muted); }
+  @media (hover: hover) {
+    .chip:hover { border-color: var(--muted); }
+  }
 
   main { flex: 1; padding: 0 16px 16px; min-height: 0; }
   #liveView { display: grid; grid-template-columns: minmax(360px, 480px) 1fr; gap: 16px; height: 100%; align-items: start; }
   #liveView .panel:last-child { max-height: 100%; }
-  @media (max-width: 980px) { #liveView { grid-template-columns: 1fr; } }
 
   .panel {
     background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
@@ -109,7 +118,11 @@
   .panel-head .spacer { flex: 1; }
 
   #radarWrap { position: relative; aspect-ratio: 1; }
-  #radar { width: 100%; height: 100%; display: block; cursor: crosshair; }
+  #radar {
+    width: 100%; height: 100%; display: block; cursor: crosshair;
+    touch-action: pan-y;  /* taps hit-test aircraft, vertical page scroll still works */
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  }
   #tip {
     position: absolute; pointer-events: none; display: none; z-index: 5;
     background: var(--surface-2); border: 1px solid var(--muted); border-radius: 6px;
@@ -135,7 +148,9 @@
   td.num { text-align: right; }
   th.num { text-align: right; }
   tr.sel td { background: #22222a; }
-  tr:hover td { background: #1c1c22; }
+  @media (hover: hover) {
+    tr:hover td { background: #1c1c22; }
+  }
   .fam { display: inline-flex; align-items: center; gap: 7px; color: var(--ink); }
   .fam .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; }
   .flight { color: var(--ink); font-weight: 700; }
@@ -175,6 +190,37 @@
 
   footer { padding: 10px 16px; border-top: 1px solid var(--border); font-size: 11.5px; color: var(--muted); line-height: 1.6; }
   footer b { color: var(--ink-2); }
+
+  /* ---------- mobile / narrow screens ---------- */
+  @media (max-width: 980px) {
+    /* Drop the fixed-height app layout: let the page flow and scroll naturally.
+       (The forced 100% grid height made the table and footer overlap the radar
+       on iOS Safari.) */
+    html, body { height: auto; }
+    body { min-height: 100vh; min-height: 100svh; }
+    #liveView { grid-template-columns: 1fr; height: auto; gap: 12px; }
+    #liveView .panel:last-child { max-height: none; }
+    /* explicit square instead of aspect-ratio — Safari mis-sizes the grid row otherwise */
+    #radarWrap { aspect-ratio: auto; height: min(calc(100vw - 34px), 64vh); }
+    #schedView, #schedView .panel { height: auto; }
+    .tbl-scroll { -webkit-overflow-scrolling: touch; }
+    .setup input { font-size: 16px; }  /* <16px makes iOS zoom into the field */
+  }
+  @media (max-width: 700px) {
+    header { padding: 8px 10px; gap: 8px 10px; }
+    .brand { font-size: 15px; }
+    #clock { font-size: 13px; }
+    nav.tabs { padding: 8px 10px 0; }
+    nav.tabs button { padding: 7px 12px; font-size: 12px; }
+    #filters { padding: 8px 10px; gap: 6px; }
+    main { padding: 0 10px 10px; }
+    #radarWrap { height: min(calc(100vw - 22px), 64vh); }
+    .panel-head { flex-wrap: wrap; }
+    th { padding: 7px 8px; }
+    td { padding: 7px 8px; font-size: 12px; }
+    footer { font-size: 10.5px; padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); }
+    .setup input { width: 100%; }
+  }
 </style>
 </head>
 <body>
@@ -251,6 +297,14 @@
 
 <script>
 "use strict";
+/* AbortSignal.timeout is missing on iOS < 15.4 — without it every fetch throws */
+if (typeof AbortSignal.timeout !== "function") {
+  AbortSignal.timeout = ms => {
+    const c = new AbortController();
+    setTimeout(() => c.abort(), ms);
+    return c.signal;
+  };
+}
 /* ============================== CONSTANTS ============================== */
 const LAX = { lat: 33.9425, lon: -118.4081 };
 const NM_PER_DEG = 60;
@@ -765,35 +819,50 @@ function drawRadar() {
   });
 }
 
-// hover tooltip
+// tooltip + selection — pointer events so both mouse hover and touch taps work
 const tip = document.getElementById("tip");
-canvas.addEventListener("mousemove", ev => {
-  const r = canvas.getBoundingClientRect();
-  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
-  let best = null, bd = 14;
+function hitTest(mx, my, radius) {
+  let best = null, bd = radius;
   for (const it of (state._hitList || [])) {
     const d = Math.hypot(it.q.x - mx, it.q.y - my);
     if (d < bd) { bd = d; best = it; }
   }
+  return best;
+}
+function showTip(f, mx, my, r) {
+  tip.innerHTML = `<b>${esc(f.cs)}</b> ${f.airline ? "· " + esc(f.airline) : ""}<br>
+    ${esc(f.typeName)} (${esc(f.type)})<br>
+    ${f.orig ? "from " + esc(f.orig.iata) + " " + esc(f.orig.city || "") + "<br>" : ""}
+    ${Math.round(f.dist)} NM · ${typeof f.alt === "number" ? f.alt.toLocaleString() + " ft" : "—"} · ${f.gs ? Math.round(f.gs) + " kt" : ""}<br>
+    ETA ${fmtTime(f.eta)} · rwy ${f.rwy}${f.inbound === null ? " · dest unconfirmed" : ""}`;
+  tip.style.display = "block";
+  tip.style.left = Math.max(4, Math.min(mx + 14, r.width - 250)) + "px";
+  tip.style.top = Math.max(4, Math.min(my + 14, r.height - tip.offsetHeight - 8)) + "px";
+}
+canvas.addEventListener("pointermove", ev => {
+  if (ev.pointerType !== "mouse") return;   // touch handled on pointerdown
+  const r = canvas.getBoundingClientRect();
+  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  const best = hitTest(mx, my, 14);
   hoverHex = best ? best.f.hex : null;
-  if (best) {
-    const f = best.f;
-    tip.style.display = "block";
-    tip.style.left = Math.min(mx + 14, r.width - 250) + "px";
-    tip.style.top = (my + 14) + "px";
-    tip.innerHTML = `<b>${esc(f.cs)}</b> ${f.airline ? "· " + esc(f.airline) : ""}<br>
-      ${esc(f.typeName)} (${esc(f.type)})<br>
-      ${f.orig ? "from " + esc(f.orig.iata) + " " + esc(f.orig.city || "") + "<br>" : ""}
-      ${Math.round(f.dist)} NM · ${typeof f.alt === "number" ? f.alt.toLocaleString() + " ft" : "—"} · ${f.gs ? Math.round(f.gs) + " kt" : ""}<br>
-      ETA ${fmtTime(f.eta)} · rwy ${f.rwy}${f.inbound === null ? " · dest unconfirmed" : ""}`;
-  } else {
-    tip.style.display = "none";
-  }
+  if (best) showTip(best.f, mx, my, r);
+  else tip.style.display = "none";
   drawRadar();
 });
-canvas.addEventListener("mouseleave", () => { hoverHex = null; tip.style.display = "none"; drawRadar(); });
-canvas.addEventListener("click", () => {
-  state.sel = hoverHex && state.sel !== hoverHex ? hoverHex : null;
+canvas.addEventListener("pointerleave", ev => {
+  if (ev.pointerType !== "mouse") return;
+  hoverHex = null; tip.style.display = "none"; drawRadar();
+});
+canvas.addEventListener("pointerdown", ev => {
+  const r = canvas.getBoundingClientRect();
+  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  const touch = ev.pointerType !== "mouse";
+  const best = hitTest(mx, my, touch ? 26 : 14);  // fatter hit radius for fingers
+  state.sel = best && state.sel !== best.f.hex ? best.f.hex : null;
+  if (touch) {
+    if (best && state.sel) showTip(best.f, mx, my, r);
+    else tip.style.display = "none";
+  }
   render();
 });
 
