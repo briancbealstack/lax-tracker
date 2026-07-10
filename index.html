@@ -180,6 +180,7 @@
   .st.landed    { color: var(--muted); border-color: var(--baseline); }
   .st.scheduled { color: var(--ink-2); border-color: var(--baseline); }
   .st.delayed   { color: var(--serious); border-color: var(--serious); }
+  .st.diverted  { color: var(--serious); border-color: var(--serious); }
   .st.cancelled { color: var(--critical); border-color: var(--critical); }
   .likely { color: var(--warning); font-size: 11px; }
   tr.day td {
@@ -278,11 +279,13 @@
     <div class="panel">
       <div class="panel-head">
         Scheduled arrivals · next 24 h
+        <span id="schedSource" style="text-transform:none;letter-spacing:0;color:var(--muted)"></span>
         <div class="spacer"></div>
         <label style="text-transform:none;letter-spacing:0;display:flex;align-items:center;gap:6px;cursor:pointer">
           <input type="checkbox" id="likelyToggle" checked> include likely widebodies (type unconfirmed)
         </label>
-        <button id="schedRefresh" title="bypasses the 1-hour cache — spends ~6 API requests">↻ refresh</button>
+        <button id="schedSources" title="choose / change the schedule data source">⚙ sources</button>
+        <button id="schedRefresh" title="bypasses the 1-hour cache — re-queries the data source">↻ refresh</button>
       </div>
       <div id="schedContent" class="tbl-scroll"></div>
     </div>
@@ -290,7 +293,7 @@
 </main>
 
 <footer>
-  <b>Data:</b> live positions via adsb.lol / airplanes.live (community ADS-B, no key needed); routes via adsb.lol route DB; schedules via aviationstack (optional key).
+  <b>Data:</b> live positions via adsb.lol / airplanes.live (community ADS-B, no key needed) — the same network FlightRadar24 draws from; routes via adsb.lol route DB; 24-hour schedule board via AeroDataBox (recommended) or aviationstack (optional key, choose under ⚙ sources).
   &nbsp;·&nbsp; <b>*Runway is a prediction</b>, from detected flow + approach corridor (normal LAX west ops land 24R north / 25L south; inner runways 24L/25R are used at peaks; overnight over-ocean and Santa Ana east ops land on the 06/07s) — not an ATC assignment.
   &nbsp;·&nbsp; ETA = distance ÷ ground speed. All times America/Los_Angeles.
 </footer>
@@ -868,24 +871,135 @@ canvas.addEventListener("pointerdown", ev => {
 
 /* ============================== SCHEDULE BOARD ============================== */
 const schedContent = document.getElementById("schedContent");
-let schedCache = null, schedAt = 0;
+let schedCache = null, schedAt = 0;   // schedCache = { source, rows:[SRow] }
 
-function classifySched(f) {
-  const raw = ((f.aircraft && (f.aircraft.icao || f.aircraft.iata)) || "").toUpperCase().trim();
-  const icao = WB[raw] ? raw : IATA_TYPE[raw];
-  if (icao && WB[icao]) return { family: WB[icao][0], name: WB[icao][1], confirmed: true };
-  // no equipment info → heuristics
-  const al = f.airline && f.airline.iata;
-  const org = f.departure && f.departure.iata;
-  const ap = org && AIRPORTS[org.toUpperCase()];
-  const far = ap ? distNm(ap[0], ap[1], LAX.lat, LAX.lon) > 2600 : false;
-  if ((al && WB_AIRLINES.has(al.toUpperCase())) || far) return { family: null, name: "widebody (unconfirmed)", confirmed: false };
+/* widebody family from a free-text aircraft model string (AeroDataBox), e.g.
+   "Boeing 777-300ER" → 777, "Airbus A350-900" → A350, "Boeing 747-8F" → 747.
+   Returns null for narrowbodies (737/A32x/etc.) so they're dropped. */
+function familyFromModelText(model) {
+  const s = (model || "").toUpperCase();
+  if (/A380/.test(s)) return ["A380", model];
+  if (/A35\d/.test(s)) return ["A350", model];
+  if (/A34\d/.test(s)) return ["A340", model];
+  if (/A33\d/.test(s)) return ["A330", model];
+  if (/7\s?4[0-9]/.test(s)) return ["747", model];   // 747 (checked before 74x narrow — none exist)
+  if (/7\s?7[0-9]/.test(s)) return ["777", model];
+  if (/7\s?8[0-9]/.test(s)) return ["787", model];
+  if (/7\s?6[0-9]/.test(s)) return ["767", model];
+  if (/MD-?1[01]|DC-?10|IL-?96|AN-?124|A3(00|10)|C-?17|C-?5/.test(s)) return ["OTHER", model];
   return null;
 }
+const shortModel = m => (m || "").replace(/^(Boeing|Airbus|McDonnell Douglas|Lockheed)\s+/i, "").trim();
 
-function schedRunway(f) {
-  const org = f.departure && f.departure.iata;
-  const ap = org && AIRPORTS[org.toUpperCase()];
+// LAX-local "YYYY-MM-DDTHH:MM" for the AeroDataBox airport window (max 12 h/call)
+function laxLocalISOMinute(d) {
+  const dt = new Date(d.toLocaleString("en-US", { timeZone: TZ }));
+  const p = n => String(n).padStart(2, "0");
+  return `${dt.getFullYear()}-${p(dt.getMonth() + 1)}-${p(dt.getDate())}T${p(dt.getHours())}:${p(dt.getMinutes())}`;
+}
+// AeroDataBox times look like "2026-07-10 07:15Z" / "…-07:00" — normalise to ISO for Safari
+function parseADBTime(t) {
+  if (!t) return null;
+  let s = String(t).trim().replace(" ", "T");
+  if (/T\d{2}:\d{2}Z$/.test(s)) s = s.replace("Z", ":00Z");
+  else if (/T\d{2}:\d{2}[+-]\d{2}:\d{2}$/.test(s)) s = s.replace(/(T\d{2}:\d{2})(?=[+-])/, "$1:00");
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+// shared "likely widebody" heuristic when the feed omits the aircraft type
+function likelyWB(airlineIata, origIata) {
+  const ap = origIata && AIRPORTS[origIata.toUpperCase()];
+  const far = ap ? distNm(ap[0], ap[1], LAX.lat, LAX.lon) > 2600 : false;
+  return (airlineIata && WB_AIRLINES.has(airlineIata.toUpperCase())) || far;
+}
+
+/* ---- provider normalizers → one common row shape (SRow) ----
+   { schedMs, estMs, actual, flight, airline, origIata, origName,
+     family, typeCode, typeName, confirmed, cargo, status } */
+function srow(o) {
+  return {
+    schedMs: o.schedMs ?? null, estMs: o.estMs ?? null, actual: !!o.actual,
+    flight: o.flight || "", airline: o.airline || "",
+    origIata: o.origIata || "", origName: o.origName || "",
+    family: o.family || null, typeCode: o.typeCode || "", typeName: o.typeName || "",
+    confirmed: !!o.confirmed, cargo: !!o.cargo, status: o.status || "scheduled"
+  };
+}
+
+function normStatusAV(s) {
+  s = (s || "").toLowerCase();
+  if (s === "landed") return "landed";
+  if (s === "active") return "active";
+  if (s === "cancelled" || s === "canceled") return "cancelled";
+  if (s === "diverted" || s === "incident") return "diverted";
+  return "scheduled";
+}
+function normalizeAviationstack(data) {
+  const out = [];
+  for (const f of (data || [])) {
+    if (f.flight && f.flight.codeshared) continue;         // drop codeshares
+    const sched = f.arrival && f.arrival.scheduled;
+    const schedMs = sched ? Date.parse(sched) : NaN;
+    if (!schedMs || isNaN(schedMs)) continue;
+    const estRaw = f.arrival && (f.arrival.actual || f.arrival.estimated);
+    const raw = ((f.aircraft && (f.aircraft.icao || f.aircraft.iata)) || "").toUpperCase().trim();
+    const icao = WB[raw] ? raw : IATA_TYPE[raw];
+    const org = (f.departure && f.departure.iata) || "";
+    let family = null, typeCode = "", typeName = "", confirmed = false;
+    if (icao && WB[icao]) { family = WB[icao][0]; typeName = WB[icao][1]; typeCode = icao; confirmed = true; }
+    else if (likelyWB(f.airline && f.airline.iata, org)) { /* likely, unconfirmed */ }
+    else continue;                                          // not a widebody
+    out.push(srow({
+      schedMs, estMs: estRaw ? Date.parse(estRaw) : null, actual: !!(f.arrival && f.arrival.actual),
+      flight: (f.flight && f.flight.iata) || "", airline: (f.airline && f.airline.name) || "",
+      origIata: org, origName: (f.departure && f.departure.airport) || "",
+      family, typeCode, typeName, confirmed,
+      status: normStatusAV(f.flight_status)
+    }));
+  }
+  return out;
+}
+
+function normStatusADB(s) {
+  s = (s || "").toLowerCase();
+  if (s === "arrived") return "landed";
+  if (s === "enroute" || s === "approaching" || s === "departed") return "active";
+  if (s === "delayed") return "delayed";
+  if (s.indexOf("cancel") === 0) return "cancelled";
+  if (s === "diverted") return "diverted";
+  return "scheduled";
+}
+function normalizeAeroDataBox(arrivals) {
+  const out = [];
+  for (const a of (arrivals || [])) {
+    const mv = a.movement || {};
+    const schedT = parseADBTime(mv.scheduledTime && (mv.scheduledTime.utc || mv.scheduledTime.local));
+    if (!schedT) continue;
+    const estT = parseADBTime(
+      (mv.runwayTime && (mv.runwayTime.utc || mv.runwayTime.local)) ||
+      (mv.revisedTime && (mv.revisedTime.utc || mv.revisedTime.local)));
+    const org = (mv.airport && (mv.airport.iata || mv.airport.icao)) || "";
+    const model = a.aircraft && a.aircraft.model;
+    let family = null, typeCode = "", typeName = "", confirmed = false;
+    const fam = familyFromModelText(model);
+    if (fam) { family = fam[0]; typeCode = family; typeName = shortModel(model); confirmed = true; }
+    else if (model) continue;                               // known type but narrowbody → drop
+    else if (likelyWB(a.airline && a.airline.iata, org)) { /* likely, unconfirmed */ }
+    else continue;
+    out.push(srow({
+      schedMs: schedT.getTime(), estMs: estT ? estT.getTime() : null, actual: !!(mv.runwayTime),
+      flight: (a.number || "").replace(/\s+/g, ""), airline: (a.airline && a.airline.name) || "",
+      origIata: org, origName: (mv.airport && mv.airport.name) || "",
+      family, typeCode, typeName, confirmed, cargo: !!a.isCargo,
+      status: normStatusADB(a.status)
+    }));
+  }
+  return out;
+}
+
+function schedRunway(origIata) {
+  const ap = origIata && AIRPORTS[origIata.toUpperCase()];
   if (!ap) return "—";
   const b = bearingDeg(LAX.lat, LAX.lon, ap[0], ap[1]); // direction it arrives from ≈ toward origin
   const north = (b >= 245 || b < 60);
@@ -894,6 +1008,7 @@ function schedRunway(f) {
 
 const laDay = d => d.toLocaleDateString("en-US", { timeZone: TZ, weekday: "short", month: "short", day: "numeric" });
 
+const SRC_LABEL = { aerodatabox: "AeroDataBox", aviationstack: "aviationstack", proxy: "proxy" };
 function renderSchedule() {
   if (!schedCache) return;
   const showLikely = document.getElementById("likelyToggle").checked;
@@ -902,19 +1017,20 @@ function renderSchedule() {
   const hi = now + 24 * 3600 * 1000;    // rolling 24-hour window
   const seen = new Set();
   const rows = [];
-  for (const f of schedCache) {
-    if (f.flight && f.flight.codeshared) continue; // dedupe codeshares
-    const sched = f.arrival && (f.arrival.scheduled || f.arrival.estimated);
-    const t = sched ? new Date(sched) : null;
-    if (!t || t.getTime() < lo || t.getTime() > hi) continue;
-    const key = `${(f.flight && f.flight.iata) || (f.airline && f.airline.iata) || ""}|${sched}`;
-    if (seen.has(key)) continue; // today+tomorrow queries can overlap
+  for (const r of (schedCache.rows || [])) {
+    if (!r.schedMs || r.schedMs < lo || r.schedMs > hi) continue;
+    if (!r.confirmed && !showLikely) continue;
+    const key = `${r.flight}|${r.schedMs}`;
+    if (seen.has(key)) continue;        // overlapping windows / codeshares
     seen.add(key);
-    const cls = classifySched(f);
-    if (!cls || (!cls.confirmed && !showLikely)) continue;
-    rows.push({ f, cls, t });
+    rows.push(r);
   }
-  rows.sort((a, b) => a.t.getTime() - b.t.getTime());
+  rows.sort((a, b) => a.schedMs - b.schedMs);
+  const srcEl = document.getElementById("schedSource");
+  if (srcEl) {
+    const lbl = SRC_LABEL[schedCache.source] || schedCache.source || "";
+    srcEl.textContent = lbl ? `source: ${lbl} · ${rows.length} shown` : "";
+  }
   if (!rows.length) {
     schedContent.innerHTML = `<div class="empty">No widebody arrivals in the next 24 hours (feed may be limited).</div>`;
     return;
@@ -924,31 +1040,29 @@ function renderSchedule() {
       <th>Sched</th><th>Est/Actual</th><th>Flight</th><th>Airline</th><th>From</th>
       <th>Aircraft</th><th>Rwy*</th><th>Status</th>
     </tr></thead><tbody>` +
-    rows.map(({ f, cls, t }) => {
-      const est = f.arrival && (f.arrival.actual || f.arrival.estimated);
-      const past = t.getTime() < now - 5 * 60000;
+    rows.map(r => {
+      const t = new Date(r.schedMs);
+      const past = r.schedMs < now - 5 * 60000;
       let divider = "";
       const day = laDay(t);
       if (day !== lastDay) {
         divider = `<tr class="day"><td colspan="8">${esc(day)}</td></tr>`;
         lastDay = day;
       }
-      const org = f.departure || {};
-      const ap = org.iata && AIRPORTS[org.iata.toUpperCase()];
-      const famDot = cls.family ? `<span class="dot" style="background:${FAM_COLOR[cls.family]}"></span>` :
-                                  `<span class="dot" style="background:var(--c-other)"></span>`;
-      const acTxt = cls.confirmed ? `<span class="fam">${famDot}${esc((f.aircraft.icao || f.aircraft.iata || "").toUpperCase())}</span><span class="sub">${esc(cls.name)}</span>`
-                                  : `<span class="likely">likely WB</span><span class="sub">type not in feed</span>`;
-      const st = (f.flight_status || "scheduled").toLowerCase();
+      const ap = r.origIata && AIRPORTS[r.origIata.toUpperCase()];
+      const dot = r.family ? FAM_COLOR[r.family] : "var(--c-other)";
+      const acTxt = r.confirmed
+        ? `<span class="fam"><span class="dot" style="background:${dot}"></span>${esc(r.typeCode || r.family)}</span><span class="sub">${esc(r.typeName)}${r.cargo ? " · cargo" : ""}</span>`
+        : `<span class="likely">likely WB</span><span class="sub">type not in feed</span>`;
       return divider + `<tr class="${past ? "dim" : ""}">
-        <td class="num">${t ? fmtTime(t) : "—"}</td>
-        <td class="num">${est ? fmtTime(new Date(est)) : "—"}</td>
-        <td><span class="flight">${esc((f.flight && f.flight.iata) || "")}</span></td>
-        <td style="font-family:var(--sans)">${esc((f.airline && f.airline.name) || "")}</td>
-        <td>${esc(org.iata || "—")}<span class="sub">${esc(ap ? ap[2] : (org.airport || ""))}</span></td>
+        <td class="num">${fmtTime(t)}</td>
+        <td class="num">${r.estMs ? fmtTime(new Date(r.estMs)) : "—"}</td>
+        <td><span class="flight">${esc(r.flight)}</span></td>
+        <td style="font-family:var(--sans)">${esc(r.airline)}</td>
+        <td>${esc(r.origIata || "—")}<span class="sub">${esc(ap ? ap[2] : r.origName)}</span></td>
         <td>${acTxt}</td>
-        <td><span class="rwy">${schedRunway(f)}</span></td>
-        <td><span class="st ${esc(st)}">${esc(st)}</span></td>
+        <td><span class="rwy">${schedRunway(r.origIata)}</span></td>
+        <td><span class="st ${esc(r.status)}">${esc(r.status)}</span></td>
       </tr>`;
     }).join("") + "</tbody></table>";
 }
@@ -958,44 +1072,77 @@ const SCHED_PAGES = 3;         // up to 3×100 flights per day queried
 const laDateStr = offsetDays =>
   new Date(Date.now() + offsetDays * 86400000).toLocaleDateString("en-CA", { timeZone: TZ });
 
-function saveSched(data) {
-  schedCache = data; schedAt = Date.now();
-  try { localStorage.setItem("laxwb_sched", JSON.stringify({ at: schedAt, data })); } catch (e) { /* quota */ }
+function saveSched(source, rows) {
+  schedCache = { source, rows }; schedAt = Date.now();
+  try { localStorage.setItem("laxwb_sched", JSON.stringify({ at: schedAt, source, rows })); } catch (e) { /* quota */ }
   renderSchedule();
 }
 
+// Try sources in order of accuracy: AeroDataBox (if key) → same-origin proxy → aviationstack (if key).
 async function loadSchedule(force) {
   if (schedCache && !force && Date.now() - schedAt < SCHED_TTL) { renderSchedule(); return; }
   if (!force) {
     try {
       const c = JSON.parse(localStorage.getItem("laxwb_sched") || "null");
-      if (c && Array.isArray(c.data) && Date.now() - c.at < SCHED_TTL) {
-        schedCache = c.data; schedAt = c.at; renderSchedule(); return;
+      if (c && Array.isArray(c.rows) && Date.now() - c.at < SCHED_TTL) {
+        schedCache = { source: c.source, rows: c.rows }; schedAt = c.at; renderSchedule(); return;
       }
     } catch (e) { /* corrupt cache — refetch */ }
   }
   schedContent.innerHTML = `<div class="empty">Loading next 24 h of arrivals…</div>`;
   const isLocal = location.protocol === "file:";
-  // 1) same-origin proxy (Next.js dev server / Vercel deployment with AVIATIONSTACK_KEY).
-  //    Skipped for a local file, where a relative /api fetch can't resolve.
+  const adbKey = localStorage.getItem("laxwb_adbkey") || "";
+  const avKey  = localStorage.getItem("laxwb_avkey")  || "";
+
+  // 1) AeroDataBox — most accurate: confirmed aircraft models (incl. cargo), proper est/actual.
+  if (adbKey) {
+    try { saveSched("aerodatabox", await loadAeroDataBox(adbKey)); return; }
+    catch (e) {
+      if (e.code === "auth")  { schedSetup("AeroDataBox: that RapidAPI key was rejected (401/403). Check it and try again."); return; }
+      if (e.code === "quota") { if (!avKey) { schedSetup("AeroDataBox: monthly quota reached (429) — it resets on your RapidAPI cycle. Add an aviationstack key below as a fallback."); return; } /* else fall through to av */ }
+      /* network/other → fall through to the next source */
+    }
+  }
+  // 2) same-origin proxy (Vercel/Next.js dev server with AVIATIONSTACK_KEY). Skipped for file://.
   if (!isLocal) {
     try {
       const r = await fetch("/api/lax-arrivals", { signal: AbortSignal.timeout(25000) });
       if (r.ok) {
         const j = await r.json();
-        if (Array.isArray(j.data)) { saveSched(j.data); return; }
+        if (Array.isArray(j.data)) { saveSched("proxy", normalizeAviationstack(j.data)); return; }
       }
     } catch (e) { /* not running behind the proxy — fall through */ }
   }
-  // 2) direct with a user-supplied aviationstack key.
-  //    The FREE plan only includes the real-time /flights query (no `flight_date`)
-  //    and only over HTTP. So the baseline call is real-time (today's arrivals in
-  //    all states), which every plan allows. Explicit today/tomorrow queries are a
-  //    bonus for paid plans and are skipped for good once the plan rejects them
-  //    (`function_access_restricted` / historical restriction) so we don't waste
-  //    the tiny free quota re-failing every refresh.
-  const key = localStorage.getItem("laxwb_avkey") || "";
-  if (!key) { schedSetup(); return; }
+  // 3) aviationstack direct key.
+  if (avKey) { await loadAviationstack(avKey); return; }
+  schedSetup();
+}
+
+// AeroDataBox airport FIDS: two contiguous 12-hour windows (the endpoint caps a call at 12 h).
+async function loadAeroDataBox(key) {
+  const host = "aerodatabox.p.rapidapi.com";
+  const headers = { "x-rapidapi-key": key, "x-rapidapi-host": host };
+  const now = Date.now();
+  const arrivals = [];
+  for (let block = 0; block < 2; block++) {
+    const from = new Date(now + block * 12 * 3600e3 + (block ? 60000 : 0));
+    const to   = new Date(now + (block + 1) * 12 * 3600e3);
+    const url = `https://${host}/flights/airports/icao/KLAX/${laxLocalISOMinute(from)}/${laxLocalISOMinute(to)}` +
+      `?direction=Arrival&withLeg=false&withCancelled=true&withCodeshared=false&withCargo=true&withPrivate=false&withLocation=false`;
+    let r;
+    try { r = await fetch(url, { headers, signal: AbortSignal.timeout(22000) }); }
+    catch (e) { const err = new Error("network"); err.code = "network"; throw err; }
+    if (r.status === 401 || r.status === 403) { const e = new Error("auth");  e.code = "auth";  throw e; }
+    if (r.status === 429)                      { const e = new Error("quota"); e.code = "quota"; throw e; }
+    if (!r.ok)                                 { const e = new Error("http");  e.code = "http";  throw e; }
+    const j = await r.json();
+    if (Array.isArray(j.arrivals)) arrivals.push(...j.arrivals);
+  }
+  return normalizeAeroDataBox(arrivals);
+}
+
+// aviationstack direct: real-time baseline (free) + optional dated today/tomorrow (paid).
+async function loadAviationstack(key) {
   const protos = location.protocol === "https:" ? ["https"] : ["http", "https"];
   const datedBlocked = localStorage.getItem("laxwb_nodated") === "1";
   const FATAL = {
@@ -1009,9 +1156,6 @@ async function loadSchedule(force) {
     "usage_limit_reached", "rate_limit_reached"]);
   let working = null;  // remember the protocol that connected
 
-  // Fetch one page. Resolves to an array, or throws an Error whose .code is the
-  // aviationstack error code (or "network"). API errors don't retry the other
-  // protocol (same result); only a transport failure does.
   async function fetchPage(flightDate, offset) {
     let netErr = null;
     for (const proto of (working ? [working] : protos)) {
@@ -1055,7 +1199,7 @@ async function loadSchedule(force) {
         }
       }
     }
-    saveSched(all);
+    saveSched("aviationstack", normalizeAviationstack(all));
   } catch (e) {
     if (FATAL[e.code]) schedSetup(`aviationstack: ${esc(FATAL[e.code])}`);
     else if (e.code === "function_access_restricted")
@@ -1068,30 +1212,37 @@ async function loadSchedule(force) {
 
 function schedSetup(err) {
   const isLocal = location.protocol === "file:";
-  const proxyLine = isLocal
-    ? `<p style="margin-top:8px">Tip: opened as a local file, the free plan works directly (this page uses HTTP,
-       which the free tier requires). If you later host this on an <code>https://</code> page, paste-a-key stops
-       working on the free tier — use the included <code>/api/lax-arrivals</code> proxy (Vercel) instead.</p>`
-    : `<p style="margin-top:8px">① Serve this app behind the included <code>/api/lax-arrivals</code> proxy
-       (Vercel deployment or Next.js dev server) with <code>AVIATIONSTACK_KEY</code> set in the environment —
-       it caches for an hour to protect the free 100-req/month quota, or</p>`;
+  const adbSet = !!localStorage.getItem("laxwb_adbkey");
+  const avSet  = !!localStorage.getItem("laxwb_avkey");
   schedContent.innerHTML = `<div class="setup">
-    ${err ? `<p style="color:var(--critical);margin-bottom:8px">${err}</p>` : ""}
-    <p><b style="color:var(--ink)">Schedule feed needs a (free) API key.</b> The live tab works with no key —
-    it already shows every widebody inbound within 250&nbsp;NM (~45 min lookahead). For the 24-hour scheduled
-    board:</p>
-    ${proxyLine}
-    <p style="margin-top:8px">${isLocal ? "" : "② "}Get a free key at
-    <a href="https://aviationstack.com/" target="_blank" rel="noopener" style="color:var(--c-777)">aviationstack.com</a>
-    and paste it here (stored only in this browser):</p>
-    <p style="margin-top:8px"><input id="avKey" type="password" placeholder="aviationstack access key">
-    <button id="avSave">save &amp; load</button></p>
+    ${err ? `<p style="color:var(--critical);margin-bottom:10px">${err}</p>` : ""}
+    <p><b style="color:var(--ink)">The 24-hour board needs a (free) schedule key.</b> The <b>Live Inbound</b> tab
+       needs no key — it already shows every widebody airborne within 250&nbsp;NM using the same ADS-B network
+       FlightRadar24 draws from. A key adds arrivals that haven't taken off yet:</p>
+
+    <p style="margin-top:12px"><b style="color:var(--ink)">① AeroDataBox — recommended</b> &nbsp;<span class="likely">most accurate</span><br>
+       Confirmed aircraft types (incl. cargo 747/777F) and proper estimated/actual times — the closest match to
+       FlightRadar24. Free “Basic” plan (700 req/month) at
+       <a href="https://rapidapi.com/aedbx-aedbx/api/aerodatabox" target="_blank" rel="noopener" style="color:var(--c-777)">rapidapi.com → AeroDataBox</a>,
+       then paste your <b>X-RapidAPI-Key</b>:</p>
+    <p style="margin-top:6px"><input id="adbKey" type="password" placeholder="RapidAPI key (AeroDataBox)">
+       <button id="adbSave">save &amp; load</button>${adbSet ? ' <button id="adbClear">clear</button>' : ''}</p>
+
+    <p style="margin-top:16px"><b style="color:var(--ink)">② aviationstack — fallback</b><br>
+       Free tier is 100 req/month and frequently omits aircraft types and cargo flights (so more rows show as
+       “likely WB”). Key from
+       <a href="https://aviationstack.com/" target="_blank" rel="noopener" style="color:var(--c-777)">aviationstack.com</a>:</p>
+    <p style="margin-top:6px"><input id="avKey" type="password" placeholder="aviationstack access key">
+       <button id="avSave">save &amp; load</button>${avSet ? ' <button id="avClear">clear</button>' : ''}</p>
+    ${isLocal ? "" : `<p style="margin-top:14px;color:var(--muted)">Self-hosting? Serve behind the bundled
+       <code>/api/lax-arrivals</code> proxy with <code>AVIATIONSTACK_KEY</code> set and no key is needed here.</p>`}
+    <p style="margin-top:10px;color:var(--muted)">Keys are stored only in this browser (localStorage).</p>
   </div>`;
-  const btn = document.getElementById("avSave");
-  if (btn) btn.addEventListener("click", () => {
-    const v = document.getElementById("avKey").value.trim();
-    if (v) { localStorage.setItem("laxwb_avkey", v); loadSchedule(true); }
-  });
+  const on = (id, fn) => { const b = document.getElementById(id); if (b) b.addEventListener("click", fn); };
+  on("adbSave",  () => { const v = document.getElementById("adbKey").value.trim(); if (v) { localStorage.setItem("laxwb_adbkey", v); loadSchedule(true); } });
+  on("adbClear", () => { localStorage.removeItem("laxwb_adbkey"); loadSchedule(true); });
+  on("avSave",   () => { const v = document.getElementById("avKey").value.trim();  if (v) { localStorage.setItem("laxwb_avkey", v);  loadSchedule(true); } });
+  on("avClear",  () => { localStorage.removeItem("laxwb_avkey"); loadSchedule(true); });
 }
 
 /* ============================== UI WIRING ============================== */
@@ -1163,6 +1314,7 @@ function switchTab(t) {
   else drawRadar();
 }
 document.getElementById("schedRefresh").addEventListener("click", () => loadSchedule(true));
+document.getElementById("schedSources").addEventListener("click", () => schedSetup());
 document.getElementById("likelyToggle").addEventListener("change", renderSchedule);
 
 // clock + flow badge tick
